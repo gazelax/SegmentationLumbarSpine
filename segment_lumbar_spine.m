@@ -1,19 +1,19 @@
 function [maska_kregoslupa, punkty_kregow] = segment_lumbar_spine(obraz, klikniety_x, klikniety_y, skala_tolerancji)
-if nargin < 4, skala_tolerancji = 1.0; end % domyslna skala jak nie podano suwaka
+if nargin < 4, skala_tolerancji = 1.0; end
 [wysokosc, szerokosc] = size(obraz);
 klikniety_x = round(klikniety_x);
 klikniety_y = round(klikniety_y);
 maska_kregoslupa = false(wysokosc, szerokosc);
 punkty_kregow = [klikniety_x, klikniety_y];
-% Normalizacja, poprawa kontrastu i odszumianie
-obraz_norm = medfilt2(imadjust(mat2gray(obraz)), [5 5]);
-% Przyciemnienie krawedzi do zapasowego rozrostu zeby nie wlewalo sie w dysk
-obraz_krawedzie = obraz_norm - 0.10 * mat2gray(imgradient(obraz_norm));
-dysk_domykajacy = strel('disk', 6);
 % Segmentacja kliknietego kregu jako wzorca
-pierwszy_krag = segmentuj_jeden_krag(obraz, obraz_krawedzie, klikniety_x, klikniety_y, ...
-    0.004 * wysokosc * szerokosc, 0.05 * wysokosc * szerokosc, 0.10 * skala_tolerancji, ...
-    dysk_domykajacy, false(wysokosc, szerokosc), skala_tolerancji);
+pierwszy_krag = segment_vertebra(obraz, klikniety_x, klikniety_y, skala_tolerancji);
+if ~any(pierwszy_krag(:)), return; end
+pierwszy_krag = imfill(imclose(pierwszy_krag, strel('disk', 6)), 'holes');
+if pierwszy_krag(klikniety_y, klikniety_x)
+    pierwszy_krag = bwselect(pierwszy_krag, klikniety_x, klikniety_y);
+else
+    pierwszy_krag = bwareafilt(pierwszy_krag, 1);
+end
 if ~any(pierwszy_krag(:)), return; end
 maska_kregoslupa = pierwszy_krag;
 % Parametry wzorcowe z pierwszego kregu
@@ -31,8 +31,8 @@ for kierunek = [-1, 1]
     krok_x = 0;
     krok_y = kierunek * 1.25 * wys_lok; % przeskok przez dysk
     ma_wektor = false;
-    jasnosc = median(obraz_norm(pierwszy_krag));
-    rozrzut = max(0.03, std(obraz_norm(pierwszy_krag)));
+    jasnosc = median(obraz(pierwszy_krag));
+    rozrzut = max(0.04, std(obraz(pierwszy_krag)));
     for numer_kroku = 1:7 % max kregow w jedna strone
         cel_x = round(aktualny_x + krok_x);
         cel_y = round(aktualny_y + krok_y);
@@ -48,17 +48,15 @@ for kierunek = [-1, 1]
         % Odstep od starych kregow zeby sie nie kleily
         bariera = imdilate(maska_kregoslupa, strel('disk', 1));
         % Szukanie punktu startowego w kolejnym kregu
-        [nowy_x, nowy_y, znaleziono] = znajdz_punkt_startowy(obraz_norm, bariera, cel_x, cel_y, ...
+        [nowy_x, nowy_y, znaleziono] = znajdz_punkt_startowy(obraz, bariera, cel_x, cel_y, ...
             mnoznik_x * szer_lok, 0.40 * wys_lok, jasnosc, rozrzut * skala_tolerancji, pole_lok);
         if ~znaleziono
-            [nowy_x, nowy_y, znaleziono] = znajdz_punkt_startowy(obraz_norm, bariera, cel_x, cel_y, ...
+            [nowy_x, nowy_y, znaleziono] = znajdz_punkt_startowy(obraz, bariera, cel_x, cel_y, ...
                 1.30 * szer_lok, 0.55 * wys_lok, jasnosc, rozrzut * 1.3 * skala_tolerancji, pole_lok);
         end
         if ~znaleziono, break; end
-        % Segmentacja kolejnego kregu
-        tolerancja = min(0.25, max(0.03, 2.0 * rozrzut * skala_tolerancji));
-        nowy_krag = segmentuj_jeden_krag(obraz, obraz_krawedzie, nowy_x, nowy_y, ...
-            0.25 * pole_lok, 1.8 * pole_lok, tolerancja, dysk_domykajacy, bariera, skala_tolerancji);
+        % Segmentacja kolejnego kregu (tolerancja liczona z 5x5 w segment_vertebra)
+        nowy_krag = segment_vertebra(obraz, nowy_x, nowy_y, skala_tolerancji, bariera);
         if sum(nowy_krag(:)) < 0.15 * pole_lok || sum(nowy_krag(:)) > 2.0 * pole_lok
             break;
         end
@@ -66,8 +64,7 @@ for kierunek = [-1, 1]
         ramka = cechy_nowego(1).BoundingBox;
         % Jak krag wyszedl za wysoki to zawezamy prog (przeciek w dysk)
         if ramka(4) > 1.32 * wys_lok
-            krag_ciasny = segmentuj_jeden_krag(obraz, obraz_krawedzie, nowy_x, nowy_y, ...
-                0.25 * pole_lok, 1.8 * pole_lok, 0.65 * tolerancja, dysk_domykajacy, bariera, 0.65 * skala_tolerancji);
+            krag_ciasny = segment_vertebra(obraz, nowy_x, nowy_y, 0.65 * skala_tolerancji, bariera);
             if sum(krag_ciasny(:)) >= 0.20 * pole_lok
                 cechy_ciasne = regionprops(krag_ciasny, 'Area', 'Centroid', 'BoundingBox', 'Solidity');
                 if cechy_ciasne(1).BoundingBox(4) < ramka(4)
@@ -120,8 +117,8 @@ for kierunek = [-1, 1]
         pole_lok = 0.7 * pole_lok + 0.3 * cechy_nowego(1).Area;
         szer_lok = 0.7 * szer_lok + 0.3 * ramka(3);
         wys_lok = 0.7 * wys_lok + 0.3 * ramka(4);
-        jasnosc = 0.7 * median(obraz_norm(nowy_krag)) + 0.3 * jasnosc;
-        rozrzut = max(0.03, std(obraz_norm(nowy_krag)));
+        jasnosc = 0.7 * median(obraz(nowy_krag)) + 0.3 * jasnosc;
+        rozrzut = max(0.03, std(obraz(nowy_krag)));
     end
 end
 end
@@ -159,32 +156,4 @@ end
 nowy_x = x1 + lokalne_x(idx_min) - 1;
 nowy_y = y1 + lokalne_y(idx_min) - 1;
 znaleziono = true;
-end
-% Segmentacja jednego kregu + zapasowe grayconnected
-function krag = segmentuj_jeden_krag(obraz, obraz_krawedzie, nowy_x, nowy_y, min_pole, max_pole, tolerancja, dysk_domykajacy, bariera, skala_tolerancji)
-[krag, ~] = segment_vertebra(obraz, nowy_x, nowy_y, skala_tolerancji);
-krag = krag & ~bariera; % zeby nie zlalo z poprzednim kregiem
-if krag(nowy_y, nowy_x)
-    krag = bwselect(krag, nowy_x, nowy_y);
-else
-    krag = false(size(obraz_krawedzie));
-end
-% Zapasowy rozrost gdyby maska wyszla za mala albo wylala sie na tlo
-for mnoznik = [1.0, 0.6]
-    if sum(krag(:)) >= min_pole && sum(krag(:)) <= max_pole, break; end
-    if mnoznik == 0.6 && sum(krag(:)) < min_pole, break; end
-    maska_pom = grayconnected(obraz_krawedzie, nowy_y, nowy_x, mnoznik * tolerancja) & ~bariera;
-    maska_pom = imopen(imfill(maska_pom, 'holes'), strel('disk', 3)); % odciecie wypustek
-    if maska_pom(nowy_y, nowy_x)
-        krag = bwselect(maska_pom, nowy_x, nowy_y);
-    else
-        krag = false(size(obraz_krawedzie));
-    end
-end
-if ~any(krag(:)), return; end
-% Domkniecie wzerow i lekkie poszerzenie bez wchodzenia na bariere
-krag = imdilate(imfill(imclose(krag, dysk_domykajacy), 'holes'), strel('disk', 1)) & ~bariera;
-if krag(nowy_y, nowy_x)
-    krag = bwselect(krag, nowy_x, nowy_y);
-end
 end
